@@ -9,6 +9,7 @@ import {
   LogOut,
   PlusCircle,
   Database,
+  Settings,
 } from 'lucide-react';
 import { apiRequest, AuthTokens, loadStoredTokens, saveStoredTokens } from './lib/api';
 import { AuthGate } from './components/AuthGate';
@@ -18,8 +19,9 @@ import { ProductionView } from './components/ProductionView';
 import { InventoryView } from './components/InventoryView';
 import { AgentWorkspaceView } from './components/AgentWorkspaceView';
 import { AuditView } from './components/AuditView';
+import { OnboardingWizard } from './components/OnboardingWizard';
 
-type NavTab = 'dashboard' | 'orders' | 'production' | 'inventory' | 'agent' | 'audit';
+type NavTab = 'dashboard' | 'orders' | 'production' | 'inventory' | 'agent' | 'audit' | 'setup';
 
 export const App: React.FC = () => {
   const [tokens, setTokens] = useState<AuthTokens | null>(() => loadStoredTokens());
@@ -28,14 +30,18 @@ export const App: React.FC = () => {
   const [orgId, setOrgId] = useState<string>('');
   const [userEmail, setUserEmail] = useState<string>('');
   const [dashboard, setDashboard] = useState<any>(null);
+  const [onboardingState, setOnboardingState] = useState<any>(null);
+  const [accountLoading, setAccountLoading] = useState<boolean>(Boolean(loadStoredTokens()));
+  const [onboardingLoading, setOnboardingLoading] = useState(false);
+  const [creatingNewOrg, setCreatingNewOrg] = useState(false);
   const [dashLoading, setDashLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
-  const [newOrgName, setNewOrgName] = useState('');
   const [agentGoalPrompt, setAgentGoalPrompt] = useState<string | undefined>(undefined);
 
-  const loadAccount = async (activeTokens: AuthTokens) => {
+  const loadAccount = async (activeTokens: AuthTokens, preferredOrgId?: string) => {
     setError(null);
+    setAccountLoading(true);
     try {
       const me = await apiRequest<{ user: { id: string; email: string }; organizations: any[] }>('/auth/me', {
         token: activeTokens.accessToken,
@@ -45,13 +51,19 @@ export const App: React.FC = () => {
       const list = me.organizations ?? [];
       setOrgs(list);
       if (list.length > 0) {
-        const firstId = list[0].organization_id || list[0].id;
-        setOrgId((prev) => (prev && list.some((o) => (o.organization_id || o.id) === prev) ? prev : firstId));
+        const chosen =
+          preferredOrgId && list.some((o) => (o.organization_id || o.id) === preferredOrgId)
+            ? preferredOrgId
+            : list[0].organization_id || list[0].id;
+        setOrgId(chosen);
       } else {
         setOrgId('');
+        setOnboardingState(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load workspace');
+    } finally {
+      setAccountLoading(false);
     }
   };
 
@@ -61,41 +73,40 @@ export const App: React.FC = () => {
     }
   }, [tokens?.accessToken]);
 
-  const loadDashboard = async (targetOrgId: string) => {
+  const loadOrgWorkspace = async (targetOrgId: string) => {
     if (!targetOrgId) return;
+    setOnboardingLoading(true);
     setDashLoading(true);
     setError(null);
     try {
-      const d = await apiRequest(`/organizations/${targetOrgId}/dashboard`, { onTokensRefreshed: setTokens });
-      setDashboard(d);
+      const [onb, dash] = await Promise.all([
+        apiRequest(`/organizations/${targetOrgId}/onboarding`, { onTokensRefreshed: setTokens }),
+        apiRequest(`/organizations/${targetOrgId}/dashboard`, { onTokensRefreshed: setTokens }),
+      ]);
+      setOnboardingState(onb);
+      setDashboard(dash);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load dashboard');
+      setError(err instanceof Error ? err.message : 'Failed to load workspace');
     } finally {
+      setOnboardingLoading(false);
       setDashLoading(false);
     }
   };
 
   useEffect(() => {
     if (tokens && orgId) {
-      loadDashboard(orgId);
+      loadOrgWorkspace(orgId);
     }
   }, [tokens?.accessToken, orgId, tab]);
 
-  const createOrganization = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newOrgName.trim()) return;
-    setError(null);
-    try {
-      const res = await apiRequest<{ id: string }>('/organizations', {
-        method: 'POST',
-        body: { legalName: newOrgName.trim() },
-      });
-      setNewOrgName('');
-      if (tokens) await loadAccount(tokens);
-      setOrgId(res.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create organization');
+  const handleOnboardingCompleted = async (completedOrgId: string) => {
+    setCreatingNewOrg(false);
+    if (tokens) {
+      await loadAccount(tokens, completedOrgId);
     }
+    setOrgId(completedOrgId);
+    setTab('dashboard');
+    await loadOrgWorkspace(completedOrgId);
   };
 
   const seedDemo = async () => {
@@ -104,7 +115,7 @@ export const App: React.FC = () => {
     setError(null);
     try {
       await apiRequest(`/organizations/${orgId}/demo/seed`, { method: 'POST', body: {} });
-      await loadDashboard(orgId);
+      await loadOrgWorkspace(orgId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to seed demo data');
     } finally {
@@ -125,17 +136,26 @@ export const App: React.FC = () => {
     setOrgs([]);
     setOrgId('');
     setDashboard(null);
+    setOnboardingState(null);
+    setCreatingNewOrg(false);
   };
 
   if (!tokens) {
     return <AuthGate onAuthenticated={setTokens} />;
   }
 
+  const onboardingCompleted = onboardingState?.onboarding?.status === 'completed';
+  const showWizard =
+    creatingNewOrg ||
+    orgs.length === 0 ||
+    tab === 'setup' ||
+    (orgId && onboardingState && !onboardingCompleted);
+
   return (
     <div className="layout-shell">
       <aside className="sidebar">
         <div className="brand">LoomPulse Ops</div>
-        <div className="brand-sub">Apparel Recovery Platform</div>
+        <div className="brand-sub">Manufacturing Operations ERP</div>
 
         <nav className="nav-list">
           {[
@@ -145,13 +165,20 @@ export const App: React.FC = () => {
             { id: 'inventory', label: 'Inventory', icon: Boxes },
             { id: 'agent', label: 'AI Agent Workspace', icon: Bot },
             { id: 'audit', label: 'Audit History', icon: History },
+            { id: 'setup', label: 'Company Setup', icon: Settings },
           ].map((item) => {
             const Icon = item.icon;
+            const disabled = !orgId || (!onboardingCompleted && item.id !== 'setup');
             return (
               <button
                 key={item.id}
-                className={`nav-btn ${tab === item.id ? 'active' : ''}`}
-                onClick={() => setTab(item.id as NavTab)}
+                className={`nav-btn ${(showWizard && item.id === 'setup') || (!showWizard && tab === item.id) ? 'active' : ''}`}
+                disabled={disabled}
+                style={{ opacity: disabled ? 0.5 : 1 }}
+                onClick={() => {
+                  setCreatingNewOrg(false);
+                  setTab(item.id as NavTab);
+                }}
               >
                 <Icon size={16} />
                 <span>{item.label}</span>
@@ -172,35 +199,39 @@ export const App: React.FC = () => {
         <header className="topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 15 }}>Organization:</strong>
-            {orgs.length > 0 && (
+            {orgs.length > 0 ? (
               <select
                 className="select"
                 style={{ width: 280 }}
                 value={orgId}
-                onChange={(e) => setOrgId(e.target.value)}
+                onChange={(e) => {
+                  setCreatingNewOrg(false);
+                  setTab('dashboard');
+                  setOrgId(e.target.value);
+                }}
               >
                 {orgs.map((o) => (
                   <option key={o.organization_id || o.id} value={o.organization_id || o.id}>
-                    {o.legal_name} ({o.role_name ?? 'Owner'})
+                    {o.legal_name}
                   </option>
                 ))}
               </select>
+            ) : (
+              <span className="badge badge-warn">Onboarding Required</span>
             )}
-            <form onSubmit={createOrganization} style={{ display: 'flex', gap: 6 }}>
-              <input
-                className="input"
-                style={{ width: 210 }}
-                placeholder="New factory / org name..."
-                value={newOrgName}
-                onChange={(e) => setNewOrgName(e.target.value)}
-              />
-              <button type="submit" className="btn">
-                <PlusCircle size={14} /> Create Org
-              </button>
-            </form>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setCreatingNewOrg(true);
+                setTab('setup');
+              }}
+            >
+              <PlusCircle size={14} /> New Factory Onboarding
+            </button>
           </div>
 
-          {orgId && (
+          {orgId && onboardingCompleted && (
             <button className="btn" onClick={seedDemo} disabled={seeding}>
               <Database size={14} /> {seeding ? 'Seeding...' : 'Seed Synthetic Apparel Demo'}
             </button>
@@ -210,13 +241,20 @@ export const App: React.FC = () => {
         <main className="content">
           {error && <div className="alert alert-error">{error}</div>}
 
-          {!orgId ? (
-            <div className="card">
-              <h3 style={{ margin: '0 0 8px' }}>Welcome to LoomPulse Ops</h3>
-              <p style={{ margin: 0, color: 'var(--muted)', fontSize: 14 }}>
-                Create your manufacturing organization above to initialize workflows, inventory, orders, and the AI Production Recovery Agent.
-              </p>
-            </div>
+          {accountLoading || (onboardingLoading && orgId && !onboardingState) ? (
+            <div className="card">Loading organization workspace configuration...</div>
+          ) : showWizard ? (
+            <OnboardingWizard
+              orgId={creatingNewOrg || orgs.length === 0 ? null : orgId}
+              userEmail={userEmail}
+              initialState={creatingNewOrg || orgs.length === 0 ? undefined : onboardingState}
+              onCompleted={handleOnboardingCompleted}
+              onCancelEdit={
+                onboardingCompleted && !creatingNewOrg
+                  ? () => setTab('dashboard')
+                  : undefined
+              }
+            />
           ) : (
             <>
               {tab === 'dashboard' && (
@@ -224,13 +262,15 @@ export const App: React.FC = () => {
                   data={dashboard}
                   loading={dashLoading}
                   error={error}
-                  onRefresh={() => loadDashboard(orgId)}
+                  onRefresh={() => loadOrgWorkspace(orgId)}
                   onSeedDemo={seedDemo}
                   seeding={seeding}
                   onNavigateAgent={(prompt) => {
                     setAgentGoalPrompt(prompt);
                     setTab('agent');
                   }}
+                  onNavigateTab={(nextTab) => setTab(nextTab)}
+                  onOpenSetup={() => setTab('setup')}
                 />
               )}
               {tab === 'orders' && (

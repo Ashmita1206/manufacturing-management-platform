@@ -55,22 +55,40 @@ export async function apiRequest<T = any>(
     const headers: Record<string, string> = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (bearer) headers.Authorization = `Bearer ${bearer}`;
-    return fetch(`${API_BASE}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    try {
+      return await fetch(`${API_BASE}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+    } catch (err) {
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'this page';
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new ApiError(
+        0,
+        `Cannot reach LoomPulse Ops API at ${API_BASE}. Ensure the backend server is running and CORS allows ${origin}. (${detail})`,
+      );
+    }
   };
 
   let res = await exec(token);
   if (res.status === 401 && !path.startsWith('/auth/')) {
     const stored = loadStoredTokens();
     if (stored?.refreshToken) {
-      const refRes = await fetch(`${API_BASE}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: stored.refreshToken }),
-      });
+      let refRes: Response;
+      try {
+        refRes = await fetch(`${API_BASE}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: stored.refreshToken }),
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new ApiError(
+          0,
+          `Cannot reach LoomPulse Ops API at ${API_BASE} to refresh your session. (${detail})`,
+        );
+      }
       if (refRes.ok) {
         const nextTokens: AuthTokens = await refRes.json();
         saveStoredTokens(nextTokens);

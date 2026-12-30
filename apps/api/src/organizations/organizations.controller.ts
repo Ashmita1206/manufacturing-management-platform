@@ -1,9 +1,11 @@
-import { Body, Controller, Get, Param, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Put, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { Need } from '../common/decorators/require-perm.decorator';
 import { AuthGuard } from '../common/guards/auth.guard';
 import { DatabaseService } from '../database/database.service';
 import { DemoSeedService } from './demo-seed.service';
+import { InitializeWorkspaceDto, SaveOnboardingDraftDto, TeamInviteInputDto } from './onboarding.dto';
+import { OnboardingService } from './onboarding.service';
 import { CreateDepartmentDto, CreateOrgDto, CreateUnitDto } from './organizations.dto';
 
 @Controller('organizations')
@@ -13,11 +15,22 @@ export class OrganizationsController {
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
     private readonly demoSeed: DemoSeedService,
+    private readonly onboarding: OnboardingService,
   ) {}
 
   @Get()
   listMyOrgs(@Req() r: any) {
     return this.db.query('SELECT * FROM user_organizations($1)', [r.userId]);
+  }
+
+  @Get('onboarding/templates')
+  getOnboardingTemplates() {
+    return this.onboarding.getTemplates();
+  }
+
+  @Post('onboarding/initialize')
+  createAndOnboard(@Req() r: any, @Body() dto: InitializeWorkspaceDto) {
+    return this.onboarding.createAndInitialize(r.userId, dto);
   }
 
   @Post()
@@ -55,6 +68,8 @@ export class OrganizationsController {
           `SELECT
              count(*)::int AS total_orders,
              count(*) FILTER (WHERE status NOT IN ('dispatched', 'cancelled'))::int AS active_orders,
+             count(*) FILTER (WHERE status IN ('in_production', 'qc_hold', 'material_pending'))::int AS in_production_orders,
+             count(*) FILTER (WHERE status IN ('dispatched', 'ready_for_dispatch'))::int AS completed_orders,
              count(*) FILTER (
                WHERE status = 'delayed'
                   OR (expected_delivery_date IS NOT NULL AND expected_delivery_date < CURRENT_DATE AND status NOT IN ('dispatched', 'cancelled'))
@@ -109,12 +124,82 @@ export class OrganizationsController {
         )
       ).rows;
 
+      const lowStockMaterials = (
+        await client.query(
+          `SELECT m.id, m.sku, m.name, m.category, m.unit_of_measurement,
+                  COALESCE(ii.available_quantity, 0)::numeric AS available_quantity,
+                  COALESCE(ii.reserved_quantity, 0)::numeric AS reserved_quantity,
+                  m.reorder_level::numeric AS reorder_level
+           FROM materials m
+           LEFT JOIN inventory_items ii ON ii.organization_id = m.organization_id AND ii.material_id = m.id
+           WHERE COALESCE(ii.available_quantity, 0) <= m.reorder_level
+           ORDER BY (m.reorder_level - COALESCE(ii.available_quantity, 0)) DESC, m.name ASC
+           LIMIT 10`,
+        )
+      ).rows;
+
+      const departmentStatus = (
+        await client.query(
+          `SELECT d.id, d.name, d.code, d.daily_capacity_units,
+                  count(psi.id)::int AS total_stages,
+                  count(psi.id) FILTER (WHERE psi.status IN ('in_progress', 'pending'))::int AS active_stages,
+                  count(psi.id) FILTER (WHERE psi.status = 'delayed')::int AS delayed_stages,
+                  count(psi.id) FILTER (WHERE psi.status = 'rework')::int AS rework_stages,
+                  COALESCE(sum(psi.planned_quantity), 0)::int AS planned_units,
+                  COALESCE(sum(psi.completed_quantity), 0)::int AS completed_units
+           FROM departments d
+           LEFT JOIN production_stage_instances psi
+             ON psi.organization_id = d.organization_id AND psi.department_id = d.id
+           GROUP BY d.id, d.name, d.code, d.daily_capacity_units
+           ORDER BY d.name ASC`,
+        )
+      ).rows;
+
+      const pendingApprovals = (
+        await client.query(
+          `SELECT id, run_id, action_type, action_summary, tool_name, requested_at
+           FROM agent_approvals
+           WHERE status = 'pending'
+           ORDER BY requested_at DESC
+           LIMIT 10`,
+        )
+      ).rows;
+
+      const agentInsights = (
+        await client.query(
+          `SELECT id, order_number, goal, status, current_step, diagnosis, created_at
+           FROM agent_runs
+           ORDER BY created_at DESC
+           LIMIT 5`,
+        )
+      ).rows;
+
+      const orgMeta = (
+        await client.query<{ legal_name: string; gstin: string | null; settings: Record<string, any> }>(
+          `SELECT legal_name, gstin, settings FROM organizations WHERE id = $1`,
+          [orgId],
+        )
+      ).rows[0];
+
       return {
         orders: orderStats,
         production: stageStats,
         inventory: shortageCount,
         quality: qcIssues,
         recentActivity,
+        lowStockMaterials,
+        departmentStatus,
+        pendingApprovals,
+        agentInsights,
+        organizationProfile: {
+          legalName: orgMeta?.legal_name ?? null,
+          gstin: orgMeta?.gstin ?? null,
+          onboardingStatus: orgMeta?.settings?.onboarding?.status ?? 'not_started',
+          companyProfile: orgMeta?.settings?.companyProfile ?? null,
+          manufacturingProfile: orgMeta?.settings?.manufacturingProfile ?? null,
+          businessConfig: orgMeta?.settings?.businessConfig ?? null,
+          factoryResources: orgMeta?.settings?.factoryResources ?? null,
+        },
       };
     });
   }
@@ -191,5 +276,47 @@ export class OrganizationsController {
   @Need('organizations.manage')
   seedDemo(@Param('org') orgId: string, @Req() r: any) {
     return this.demoSeed.seedApparelDemo(orgId, r.userId);
+  }
+
+  @Get(':org/onboarding')
+  @Need('orders.read')
+  getOnboarding(@Param('org', ParseUUIDPipe) orgId: string) {
+    return this.onboarding.getOnboardingState(orgId);
+  }
+
+  @Put(':org/onboarding/draft')
+  @Need('organizations.manage')
+  saveOnboardingDraft(
+    @Param('org', ParseUUIDPipe) orgId: string,
+    @Req() r: any,
+    @Body() dto: SaveOnboardingDraftDto,
+  ) {
+    return this.onboarding.saveDraft(orgId, r.userId, dto);
+  }
+
+  @Post(':org/onboarding/initialize')
+  @Need('organizations.manage')
+  initializeOrg(
+    @Param('org', ParseUUIDPipe) orgId: string,
+    @Req() r: any,
+    @Body() dto: InitializeWorkspaceDto,
+  ) {
+    return this.onboarding.initializeExistingOrg(orgId, r.userId, dto);
+  }
+
+  @Get(':org/team')
+  @Need('organizations.manage')
+  listTeam(@Param('org', ParseUUIDPipe) orgId: string) {
+    return this.onboarding.listTeam(orgId);
+  }
+
+  @Post(':org/team/invite')
+  @Need('organizations.manage')
+  inviteTeamMember(
+    @Param('org', ParseUUIDPipe) orgId: string,
+    @Req() r: any,
+    @Body() dto: TeamInviteInputDto,
+  ) {
+    return this.onboarding.inviteMember(orgId, r.userId, dto);
   }
 }

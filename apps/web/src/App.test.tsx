@@ -268,4 +268,147 @@ describe('Manufacturing Platform Frontend', () => {
       expect(screen.getByText(/Post-Execution PostgreSQL Verification Passed/i)).toBeInTheDocument();
     });
   });
+
+  it('guides new authenticated user through multi-step onboarding wizard and opens populated real dashboard', async () => {
+    window.localStorage.clear();
+    window.sessionStorage.setItem(
+      'mfg_auth_tokens_v1',
+      JSON.stringify({ accessToken: 'tok-access', refreshToken: 'tok-refresh' }),
+    );
+
+    let initialized = false;
+    let capturedInitBody: any = null;
+
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith('/auth/me')) {
+        return new Response(
+          JSON.stringify({
+            user: { id: 'u-1', email: 'founder@apexapparel.com' },
+            organizations: initialized
+              ? [{ organization_id: 'org-1', name: 'Apex Apparel Works' }]
+              : [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/organizations/onboarding/templates')) {
+        return new Response(
+          JSON.stringify({
+            industries: [
+              {
+                industryKey: 'apparel',
+                industryLabel: 'Apparel & Garments',
+                workflowName: 'Apparel Production Pipeline',
+                description: 'Standard garment flow',
+                stages: [
+                  { code: 'ORDER_RECEIVED', name: 'Order Received', position: 1, departmentCode: 'OPS', departmentName: 'Operations', slaHours: 8, required: true, needsQc: false, requiresApproval: false },
+                  { code: 'CUTTING', name: 'Cutting', position: 2, departmentCode: 'CUT', departmentName: 'Cutting', slaHours: 24, required: true, needsQc: true, requiresApproval: false },
+                  { code: 'DISPATCH', name: 'Dispatch', position: 3, departmentCode: 'DISP', departmentName: 'Dispatch', slaHours: 8, required: true, needsQc: false, requiresApproval: true },
+                ],
+                suggestedDepartments: [
+                  { code: 'OPS', name: 'Operations', defaultWorkers: 4, defaultDailyCapacity: 500 },
+                  { code: 'CUT', name: 'Cutting', defaultWorkers: 10, defaultDailyCapacity: 800 },
+                  { code: 'DISP', name: 'Dispatch', defaultWorkers: 4, defaultDailyCapacity: 800 },
+                ],
+              },
+              {
+                industryKey: 'plastics',
+                industryLabel: 'Injection Molding & Plastics',
+                workflowName: 'Plastics Production Flow',
+                description: 'Molding pipeline',
+                stages: [
+                  { code: 'MOLDING', name: 'Injection Molding', position: 1, departmentCode: 'MOLD', departmentName: 'Molding', slaHours: 24, required: true, needsQc: true, requiresApproval: false },
+                ],
+                suggestedDepartments: [
+                  { code: 'MOLD', name: 'Molding', defaultWorkers: 6, defaultDailyCapacity: 1000 },
+                ],
+              },
+            ],
+            roles: [
+              { name: 'Admin', description: 'Admin' },
+              { name: 'Production Manager', description: 'PM' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/organizations/onboarding/initialize') && init?.method === 'POST') {
+        capturedInitBody = JSON.parse(String(init.body || '{}'));
+        initialized = true;
+        return new Response(
+          JSON.stringify({ organizationId: 'org-1', status: 'completed', idempotentReplay: false }),
+          { status: 201 },
+        );
+      }
+      if (u.endsWith('/organizations/org-1/onboarding')) {
+        return new Response(
+          JSON.stringify({
+            organizationId: 'org-1',
+            onboarding: { status: 'completed', currentStep: 9, completedSteps: [1, 2, 3, 4, 5, 6, 7, 8, 9] },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/organizations/org-1/dashboard')) {
+        return new Response(
+          JSON.stringify({
+            organizationProfile: {
+              legalName: 'Apex Apparel Works',
+              companyProfile: { companyName: 'Apex Apparel Works', industry: 'Apparel & Garments', country: 'India', state: 'Tamil Nadu' },
+              manufacturingProfile: { manufacturingModel: 'make_to_order', productsManufactured: 'Cotton T-Shirts', monthlyProductionCapacity: 10000, capacityUnit: 'units' },
+              businessConfig: { defaultCurrency: 'INR' },
+            },
+            orders: { total_orders: '0', active_orders: '0', in_production_orders: '0', completed_orders: '0', delayed_orders: '0' },
+            production: { total_planned_units: '0', total_completed_units: '0' },
+            inventory: { material_count: '0', shortage_count: '0' },
+            quality: { failed_inspections: '0' },
+            lowStockMaterials: [],
+            departmentStatus: [{ id: 'd1', name: 'Cutting', code: 'CUT', daily_capacity_units: 800, active_stages: '0', completed_stages: '0', delayed_stages: '0', completed_units: '0', planned_units: '0' }],
+            pendingApprovals: [],
+            agentInsights: [],
+            recentActivity: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    render(<App />);
+
+    expect(await screen.findByText(/Welcome to LoomPulse Ops/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Save & Continue/i }));
+
+    expect(await screen.findByText(/Company & Factory Locations/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Save & Continue/i }));
+    expect(await screen.findByText(/Company \/ business name is required\./i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Company \/ Business Name \*/i), {
+      target: { value: 'Apex Apparel Works' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Save & Continue/i }));
+
+    expect(await screen.findByRole('heading', { name: /Manufacturing Profile/i })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Products Manufactured \*/i), {
+      target: { value: 'Cotton T-Shirts' },
+    });
+
+    // Step 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9
+    for (let s = 3; s <= 8; s++) {
+      fireEvent.click(screen.getByRole('button', { name: /Save & Continue/i }));
+    }
+
+    expect(await screen.findByText(/Confirm & initialize my manufacturing workspace/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Confirm & initialize my manufacturing workspace/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Initialize Workspace/i }));
+
+    expect(
+      await screen.findByText(/Your workspace is initialized — create your first live order, inventory receipt, or batch\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Apex Apparel Works')).toBeInTheDocument();
+    expect(capturedInitBody?.companyProfile?.companyName).toBe('Apex Apparel Works');
+    expect(capturedInitBody?.manufacturingProfile?.productsManufactured).toBe('Cotton T-Shirts');
+  });
 });

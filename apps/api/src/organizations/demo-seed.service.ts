@@ -528,6 +528,25 @@ export class DemoSeedService {
         });
       }
 
+      // Mark un-onboarded demo orgs as completed after seeding synthetic demo config cleanly
+      await client.query(
+        `UPDATE organizations
+         SET settings = jsonb_set(
+           COALESCE(settings, '{}'::jsonb),
+           '{onboarding}',
+           COALESCE(settings->'onboarding', '{}'::jsonb) || jsonb_build_object(
+             'status', 'completed',
+             'currentStep', 9,
+             'completedAt', now(),
+             'seededDemo', true
+           ),
+           true
+         )
+         WHERE id = $1
+           AND COALESCE(settings->'onboarding'->>'status', 'not_started') <> 'completed'`,
+        [orgId],
+      );
+
       return {
         synthetic: true,
         alreadySeeded: Boolean(existing1042),

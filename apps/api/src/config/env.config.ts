@@ -70,7 +70,9 @@ export function loadConfig(): AppConfig {
       (process.env.TRAJECTDB_URL?.trim() || process.env.OMEGA_TRAJECTDB_URL?.trim())?.replace(/\/+$/, '') || undefined,
     trajectdbApiKey:
       process.env.TRAJECTDB_API_KEY?.trim() || process.env.OMEGA_TRAJECTDB_API_KEY?.trim() || undefined,
-    corsOrigin: process.env.CORS_ORIGIN?.trim() || 'http://localhost:5173',
+    corsOrigin:
+      process.env.CORS_ORIGIN?.trim() ||
+      'http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174',
   };
 }
 
