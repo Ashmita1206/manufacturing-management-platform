@@ -1,268 +1,101 @@
-# Manufacturing Management Platform — API Reference
+# API Documentation
 
-Base URL (default): `http://localhost:3000`
+Base URL (local development): `http://localhost:3000`
 
-All JSON endpoints enforce strict payload validation (`whitelist: true`, `forbidNonWhitelisted: true`): unknown properties in request bodies return `400 Bad Request`. Rate limiting defaults to `30` requests per `60` seconds per client (`RATE_LIMIT` env var).
-
-## Authentication & Authorization Model
-
-- **Access Token**: Short-lived `HS256` JWT (`expiresIn: 15m`) carrying `sub` (user UUID) and `exp`.
-  - Send in header: `Authorization: Bearer <accessToken>`
-  - Missing header, non-`Bearer` scheme, invalid signature, missing `exp`, expired token, or non-UUID `sub` returns `401 Unauthorized`.
-- **Refresh Token**: 32-byte random hex secret (`64` hex chars), stored in PostgreSQL as a SHA-256 hash (`expires_at` default `7 days`).
-  - Single-use rotation: calling `POST /auth/refresh` revokes the submitted token and issues a new `{ accessToken, refreshToken }` pair. Reusing an already-revoked or expired token returns `401 Unauthorized`.
-  - Calling `POST /auth/logout` revokes the submitted refresh token (`204 No Content`). Existing access tokens remain valid until their 15-minute expiry.
-- **Organization Permissions**:
-  - Creating an organization (`POST /organizations`) creates an active membership for the caller, an `Owner` role with `workflows.read` and `workflows.manage`, and binds the caller to that role.
-  - Organization-scoped endpoints require an active membership in `:org` and the required permission:
-
-| Endpoint | Auth | Required Permission |
-| --- | --- | --- |
-| `POST /auth/register` | Public | None |
-| `POST /auth/login` | Public | None |
-| `POST /auth/refresh` | Public (refresh token body) | None |
-| `POST /auth/logout` | Public (refresh token body) | None |
-| `POST /organizations` | Bearer JWT | Authenticated user |
-| `GET /organizations/:org/workflows` | Bearer JWT | Active member + `workflows.read` |
-| `POST /organizations/:org/workflows` | Bearer JWT | Active member + `workflows.manage` |
-| `POST /organizations/:org/workflows/:wf/stages` | Bearer JWT | Active member + `workflows.manage` |
+All `/organizations/*` endpoints enforce Bearer JWT authentication (`AuthGuard`), active organization membership, RBAC permission verification (`member_permissions(userId, orgId)`), and PostgreSQL transaction-scoped RLS (`SET LOCAL app.org_id`).
 
 ---
 
-## Endpoints
+## 1. Health & Auth
 
-### 1. Register User
-`POST /auth/register`
+- `GET /health` — Verifies database connectivity (`SELECT 1`), current DB role (`app_api`), `schemaCapabilities` (`hasFinancialLedger`, `hasKnowledgeRegistry`), `modelProvider` configuration summary (secrets redacted), `qdrant` status, `traceAi` tracer status, and `trajectDb` engine/server status.
+- `POST /auth/register` — `{ email, password }` -> `{ accessToken, refreshToken }`
+- `POST /auth/login` — `{ email, password }` -> `{ accessToken, refreshToken }`
+- `POST /auth/refresh` — `{ refreshToken }` -> rotated `{ accessToken, refreshToken }`
+- `POST /auth/logout` — `{ refreshToken }` -> revokes refresh token
+- `GET /auth/me` — Returns `{ user, organizations }` for the authenticated token
 
-- **Auth**: None
-- **Body**:
-  - `email` (string, valid email, max 320 chars, stored lowercased)
-  - `password` (string, 10–128 chars)
+## 2. Organizations, Units, Departments & Demo Seed
 
-**Example Request**:
-```json
-{
-  "email": "owner@example.com",
-  "password": "strong-password-123"
-}
-```
+- `GET /organizations` — Lists authenticated user's organizations & roles
+- `POST /organizations` — `{ legalName, gstin? }` -> `{ id }` (assigns caller as `Owner` with all 14 permissions)
+- `GET /organizations/:org/dashboard` (`orders.read`) — Live counts (`active_orders`, `delayed_orders`, `orders_at_risk`, `open_shortages`, `open_quality_issues`, stage completion totals, recent audit log entries)
+- `GET/POST /organizations/:org/units` (`workflows.read` / `workflows.manage`)
+- `GET/POST /organizations/:org/departments` (`workflows.read` / `workflows.manage`)
+- `POST /organizations/:org/demo/seed` (`organizations.manage`) — Idempotently seeds clearly labelled synthetic apparel demo data (9 departments, 9-stage apparel workflow, materials/receipts, `ORD-1042` delayed bottleneck, `ORD-1043` material shortage/missing ETA, `ORD-1044` QC rework hold, `ORD-1045` on-track)
 
-**Example Response (`201 Created`)**:
-```json
-{
-  "accessToken": "<jwt>",
-  "refreshToken": "<64-hex-token>"
-}
-```
+## 3. Workflows (Legacy Phase 1A + Configurable Manufacturing Core)
 
-**Errors**: `400 Bad Request` (validation error), `409 Conflict` (email already registered), `429 Too Many Requests`.
+- Legacy preserved: `GET/POST /organizations/:org/workflows`, `POST /organizations/:org/workflows/:wf/stages`
+- `GET/POST /organizations/:org/production-workflows` (`workflows.read` / `workflows.manage`) — Create multi-stage configurable pipelines with departments, SLA hours, required/QC flags
+- `POST /organizations/:org/production-workflows/:wf/stages` (`workflows.manage`)
+- `PATCH /organizations/:org/production-workflows/:wf/stages/:stageId` (`workflows.manage`)
+- `POST /organizations/:org/production-workflows/:wf/stages/reorder` (`workflows.manage`) — `{ stageIds: string[] }` safe deferred swap
+- `POST /organizations/:org/production-workflows/:wf/dependencies` (`workflows.manage`) — Cycle-checked stage dependencies
+- `DELETE /organizations/:org/production-workflows/:wf/dependencies/:depId` (`workflows.manage`)
 
----
+## 4. Orders
 
-### 2. Login
-`POST /auth/login`
+- `GET /organizations/:org/orders` (`orders.read`) — Query filters: `status`, `search`, `delayedOnly`, `page`, `pageSize`
+- `GET /organizations/:org/orders/:orderId` (`orders.read`) — Full bundle (`order`, `items`, `statusHistory`, `materialAllocations`, `batches`, `stageInstances`, `qualityChecks`)
+- `POST /organizations/:org/orders` (`orders.manage`)
+- `PATCH /organizations/:org/orders/:orderId` (`orders.manage`) — Prevents `ready_for_dispatch` / `dispatched` if required stages are incomplete
+- `GET /organizations/:org/orders/:orderId/history` (`orders.read`)
 
-- **Auth**: None
-- **Body**:
-  - `email` (string, valid email, max 320 chars)
-  - `password` (string, 10–128 chars)
+## 5. Inventory & Materials
 
-**Example Request**:
-```json
-{
-  "email": "owner@example.com",
-  "password": "strong-password-123"
-}
-```
+- `GET /organizations/:org/inventory/stock` (`inventory.read`)
+- `POST /organizations/:org/inventory/materials` (`inventory.manage`)
+- `GET/POST /organizations/:org/inventory/receipts` (`inventory.read` / `inventory.manage`)
+- `GET/POST /organizations/:org/inventory/allocations` (`inventory.read` / `inventory.manage`)
+- `GET /organizations/:org/inventory/shortages` (`inventory.read`)
 
-**Example Response (`200 OK`)**:
-```json
-{
-  "accessToken": "<jwt>",
-  "refreshToken": "<64-hex-token>"
-}
-```
+## 6. Production Tracking & Quality Control
 
-**Errors**: `400 Bad Request`, `401 Unauthorized` (invalid email or password), `429 Too Many Requests`.
+- `GET/POST /organizations/:org/production/batches` (`production.read` / `production.manage`)
+- `GET /organizations/:org/production/batches/:batchId` (`production.read`)
+- `POST /organizations/:org/production/batches/:batchId/advance` (`production.manage`)
+- `POST /organizations/:org/production/stages/:stageInstanceId/progress` (`production.manage`) — Supports partial increments, rework/rejection, dependency enforcement, QC gate, and `idempotencyKey`
+- `POST /organizations/:org/production/stages/:stageInstanceId/assignments` (`production.manage`)
+- `GET /organizations/:org/production/delayed-stages` (`production.read`)
+- `GET/POST /organizations/:org/quality-checks` (`quality.read` / `quality.manage`)
+- `PATCH /organizations/:org/quality-checks/:checkId/decision` (`quality.manage`)
 
----
+## 6.5. Financial Ledger & Analytics (`0004_financial_and_knowledge`)
 
-### 3. Refresh Session
-`POST /auth/refresh`
+All financial endpoints strictly distinguish **Order Value** (`orders.total_amount`), **Invoiced Revenue** (`invoices`), **Payments Received** (`payment_transactions`), and **Outstanding Balance**. Collected revenue is never inferred from `orders`. If `0004_financial_and_knowledge` is not yet applied, endpoints return `503` (for ledger mutations) or explicit `unavailableMetrics` warnings (`GET /finance/daily-summary`).
 
-- **Auth**: None (presents refresh token in JSON body)
-- **Body**:
-  - `refreshToken` (non-empty string, max 256 chars)
+- `GET /organizations/:org/finance/invoices` (`finance.read`) — Lists invoices with recorded paid sums & balances
+- `POST /organizations/:org/finance/invoices` (`finance.manage`) — `{ orderId?, invoiceNumber, currency?, subtotalAmount, taxAmount?, status?, dueDate?, notes? }`
+- `PATCH /organizations/:org/finance/invoices/:invoiceId/cancel` (`finance.manage`) — Cancels an unpaid invoice
+- `GET /organizations/:org/finance/payments` (`finance.read`) — Lists payment transactions
+- `POST /organizations/:org/finance/payments` (`finance.manage`) — `{ invoiceId, paymentReference, amount, currency?, paymentMethod?, receivedAt?, idempotencyKey?, notes? }` (prevents overpayment and payments on `cancelled`/`void`/`draft` invoices)
+- `GET /organizations/:org/finance/daily-summary` (`finance.read`) — `?date=YYYY-MM-DD` (defaults to current `Asia/Kolkata` calendar day)
 
-**Example Request**:
-```json
-{
-  "refreshToken": "<64-hex-token>"
-}
-```
+## 6.6. Qdrant Manufacturing Knowledge / SOP Retrieval (`0004_financial_and_knowledge`)
 
-**Example Response (`200 OK`)**:
-```json
-{
-  "accessToken": "<new-jwt>",
-  "refreshToken": "<new-64-hex-token>"
-}
-```
+Requires `QDRANT_URL` and `QDRANT_API_KEY` for vector search; remains safely optional when unconfigured. Every upsert/query enforces strict `organization_id` payload isolation.
 
-**Errors**: `400 Bad Request`, `401 Unauthorized` (unknown, expired, or already-used/revoked token), `429 Too Many Requests`.
+- `GET /organizations/:org/knowledge/documents` (`knowledge.read`) — Lists tenant SOP registry records (when `0004` applied)
+- `POST /organizations/:org/knowledge/documents` (`knowledge.manage`) — `{ docKey, title, category, version?, sourceType?, content }` (upserts to Postgres + Qdrant Cloud Inference collection)
+- `POST /organizations/:org/knowledge/seed-sops` (`knowledge.manage`) — Idempotently ingests the 6 default apparel manufacturing SOPs (`APPAREL_DEFAULT_SOPS`)
+- `POST /organizations/:org/knowledge/search` (`knowledge.read`) — `{ query, category?, limit?, scoreThreshold? }` -> `{ configured, results, message? }`
 
----
+## 7. AI Production Recovery Agent, Conversational Analytics, Approvals, Traces & Evals
 
-### 4. Logout
-`POST /auth/logout`
+- `GET /organizations/:org/agent/status` (`agent.run`) — Safe provider config, Qdrant, TraceAI & schema readiness summary (no secrets)
+- `POST /organizations/:org/agent/runs` (`agent.run`) — `{ goal, orderId?, orderNumber?, executionMode?: 'production' | 'simulated_test', conversationHistory?, simulateInterruption?, simulateToolFailure? }`
+  - In `production` mode (default), requires `MODEL_API_KEY` (or `OPENAI_API_KEY`) and returns `503 REAL_MODEL_UNCONFIGURED` if absent—never silently falls back to deterministic simulation.
+- `GET /organizations/:org/agent/runs` (`agent.run`)
+- `GET /organizations/:org/agent/runs/:runId` (`agent.run`) — Full bundle: `run`, `checkpoints`, `toolExecutions`, `approvals`, `durableRecord`, `trajectoryAnalysis`
+- `POST /organizations/:org/agent/runs/:runId/resume` (`agent.run`) — `{ note? }`, resumes from persisted checkpoint without duplicating already-succeeded side effects
+- `POST /organizations/:org/agent/approvals/:approvalId/decide` (`agent.approve` + tool domain permission) — `{ decision: 'approved' | 'rejected', note?, simulateInterruptionAfterTool? }`
+- `GET /organizations/:org/agent/traces` (`agent.run`) — Captured `@traceai/fi-core` OTel spans, Omega events, and persisted `agent_tool_executions`
+- `POST /organizations/:org/agent/evals/run` (`agent.run`) — `{ orderNumber?, mode?: 'simulated_test' | 'live_model' }`, runs the 10-scenario Omega `EvalRunner` + recovery evaluation suite (separating simulated fixture runs from live model runs)
+- `GET /organizations/:org/agent/trajectories` (`agent.run`) — Lists tenant-scoped PII-scrubbed TrajectDB trajectories + embedded/remote engine status
+- `GET /organizations/:org/agent/runs/:runId/trajectory-analysis` (`agent.run`) — Returns step-level TrajectDB failure analysis (`verdict`, `exactFailedStepIndex`, `likelyCause`, hash-chain `integrity`, counterfactual fork)
+- `POST /organizations/:org/agent/trajectdb/benchmark` (`agent.run`) — Executes the 8-scenario labelled FP/FN failure analysis benchmark (`TP`, `TN`, `FP`, `FN`, PII redaction, tenant isolation)
 
-- **Auth**: None (revokes the provided refresh token)
-- **Body**:
-  - `refreshToken` (non-empty string, max 256 chars)
+## 8. Audit Logs
 
-**Example Request**:
-```json
-{
-  "refreshToken": "<64-hex-token>"
-}
-```
-
-**Response**: `204 No Content` (idempotent; empty body).
-
-**Errors**: `400 Bad Request`, `429 Too Many Requests`.
-
----
-
-### 5. Create Organization
-`POST /organizations`
-
-- **Auth**: `Authorization: Bearer <accessToken>`
-- **Body**:
-  - `legalName` (non-empty non-whitespace string, max 200 chars)
-  - `gstin` (optional Indian GSTIN matching `^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$`)
-
-**Example Request**:
-```json
-{
-  "legalName": "Acme Precision Castings Pvt Ltd",
-  "gstin": "27ABCDE1234F1Z5"
-}
-```
-
-**Example Response (`201 Created`)**:
-```json
-{
-  "id": "b8c4e4a1-4a94-4d30-8c34-61e4b8c3b812"
-}
-```
-
-**Errors**: `400 Bad Request`, `401 Unauthorized`, `429 Too Many Requests`.
-
----
-
-### 6. List Workflows (with Stages)
-`GET /organizations/:org/workflows`
-
-- **Auth**: `Authorization: Bearer <accessToken>`
-- **Permission**: `workflows.read` in `:org`
-- **Path Parameters**:
-  - `org`: Organization UUID
-
-**Example Response (`200 OK`)**:
-```json
-[
-  {
-    "id": "4e19f70f-1c4a-4cf8-8a74-bc38cb6bb030",
-    "name": "Sand Casting Line",
-    "stages": [
-      {
-        "organization_id": "b8c4e4a1-4a94-4d30-8c34-61e4b8c3b812",
-        "id": "2c8d55ea-6a0a-4a53-98aa-18510f0d1b7c",
-        "workflow_id": "4e19f70f-1c4a-4cf8-8a74-bc38cb6bb030",
-        "name": "Melting",
-        "position": 1,
-        "enabled": true,
-        "required": true,
-        "needs_qc": true
-      }
-    ]
-  }
-]
-```
-
-**Errors**: `401 Unauthorized`, `403 Forbidden` (non-member, inactive membership, missing permission, or non-UUID `:org`), `429 Too Many Requests`.
-
----
-
-### 7. Create Workflow
-`POST /organizations/:org/workflows`
-
-- **Auth**: `Authorization: Bearer <accessToken>`
-- **Permission**: `workflows.manage` in `:org`
-- **Path Parameters**:
-  - `org`: Organization UUID
-- **Body**:
-  - `name` (non-empty non-whitespace string, max 200 chars; unique per organization)
-
-**Example Request**:
-```json
-{
-  "name": "Sand Casting Line"
-}
-```
-
-**Example Response (`201 Created`)**:
-```json
-{
-  "id": "4e19f70f-1c4a-4cf8-8a74-bc38cb6bb030"
-}
-```
-
-**Errors**: `400 Bad Request`, `401 Unauthorized`, `403 Forbidden`, `409 Conflict` (duplicate workflow name within the organization), `429 Too Many Requests`.
-
----
-
-### 8. Add Workflow Stage
-`POST /organizations/:org/workflows/:wf/stages`
-
-- **Auth**: `Authorization: Bearer <accessToken>`
-- **Permission**: `workflows.manage` in `:org`
-- **Path Parameters**:
-  - `org`: Organization UUID
-  - `wf`: Workflow UUID belonging to `:org`
-- **Body**:
-  - `name` (non-empty non-whitespace string, max 200 chars)
-  - `position` (integer, `1..2147483647`, unique within the workflow)
-  - `required` (optional boolean, default `true`)
-  - `needsQc` (optional boolean, default `false`)
-
-**Example Request**:
-```json
-{
-  "name": "Melting",
-  "position": 1,
-  "required": true,
-  "needsQc": true
-}
-```
-
-**Example Response (`201 Created`)**:
-```json
-{
-  "id": "2c8d55ea-6a0a-4a53-98aa-18510f0d1b7c"
-}
-```
-
-**Errors**: `400 Bad Request`, `401 Unauthorized`, `403 Forbidden`, `404 Not Found` (workflow does not exist in `:org`, including cross-tenant workflow UUIDs), `409 Conflict` (duplicate stage position in workflow), `429 Too Many Requests`.
-
----
-
-## Environment Configuration
-
-| Variable | Required | Default | Notes |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | Yes | — | Must connect as `app_api` (`postgres://` or `postgresql://`), never a superuser or table owner |
-| `JWT_SECRET` | Yes | — | At least 32 non-whitespace characters |
-| `PORT` | No | `3000` | Valid TCP port (`1..65535`) |
-| `RATE_LIMIT` | No | `30` | Max requests per 60-second window |
-| `DB_POOL_MAX` | No | `20` | Max PostgreSQL pool connections (`1..100`) |
+- `GET /organizations/:org/audit-logs` (`audit.read`) — `?limit=&offset=`

@@ -1,176 +1,179 @@
-# Manufacturing Management Platform
+# LoomPulse Ops — AI-Powered Manufacturing Management Platform
 
-Independent multi-tenant manufacturing platform API core built with NestJS 12 and PostgreSQL Row-Level Security (RLS).
+An AI-native manufacturing operations platform for configurable factory workflows (with an end-to-end **apparel manufacturing** pipeline) powered by **Future AGI Omega** (`@future-agi/omega-core`), **TraceAI** (`@traceai/fi-core`), and **PostgreSQL 16 Row-Level Security**.
 
-Currently implemented:
-- User registration, login, single-use refresh token rotation, and logout revocation
-- Organization creation with initial active membership and `Owner` role
-- Permission-checked workflow and workflow-stage endpoints (`workflows.read`, `workflows.manage`)
-- PostgreSQL RLS tenant isolation (`app.org_id` scoped per transaction) and composite foreign keys
+## 1. What Problem It Solves
 
-See [docs/API.md](docs/API.md) for endpoint schemas, request/response examples, authentication, and permission rules, and [docs/architecture/DECISIONS.md](docs/architecture/DECISIONS.md) for architectural decisions.
+Apparel factories run multi-stage production lines (`Order Received -> Raw Material Arrival -> Cutting -> Stitching -> Overlocking -> Thread Cutting -> Pressing -> Packing -> Dispatch`). When a high-priority order falls behind, planners manually inspect disconnected inventory balances, PO arrival sheets, QC rework logs, and stitching line assignments—often committing to unrealistic dispatch dates or double-allocating unavailable materials.
 
----
+## 2. Why the AI Production Recovery Agent Is Useful
 
-## Project Layout
+Instead of functioning as a stateless FAQ bot, the **AI Production Recovery Agent**:
+- Queries live PostgreSQL-backed REST/service tools (`get_order_details`, `get_production_status`, `get_material_shortages`, `get_quality_issues`, `list_departments`)—never arbitrary SQL.
+- Separates **verified DB evidence**, **missing/unverified fields** (e.g., unset supplier ETAs), and **agent recommendations**.
+- Refuses to fabricate inventory or mark incomplete orders as dispatched.
+- Produces an actionable recovery plan and queues **sensitive mutations** (`reassign_production_stage`, `reallocate_material`, `update_order_schedule`, `draft_supplier_expedite`) behind explicit manager approval in `agent_approvals`.
+- Executes approved actions idempotently and verifies resulting DB state via `verify_order_state`.
 
-The Node.js/TypeScript package lives in `apps/api` (`apps/api/package.json` and `apps/api/package-lock.json`), not at the repository root. A root-level npm workspace is intentionally not configured yet because `apps/api` is currently the only JavaScript/TypeScript package and a separate Python AI service is planned later.
+## 3. How the System Works
 
-```text
-apps/api/
-  prisma/migrations/
-    0001_foundation/migration.sql   # Multi-tenant tables, composite FKs, app_user role, RLS policies
-    0002_auth/migration.sql         # refresh_tokens, app_api role, SECURITY DEFINER auth/org functions
-  src/main.ts                       # NestJS API entry point
-  test/api.test.js                  # HTTP integration and security test suite
-  .env.example                      # Environment variable template
-tests/
-  isolation.sql                     # Row-level security SQL test (runs against 0001_foundation)
-  auth_security.sql                 # Auth/privilege/RLS SQL test (runs against 0001 + 0002)
-docs/
-  API.md                            # Complete HTTP API reference
-  architecture/DECISIONS.md         # Architecture and security decisions
-```
+1. **Multi-tenant RBAC + RLS**: Every authenticated request runs in a PostgreSQL transaction scoped by `SET LOCAL app.org_id` as the restricted `app_api` role (`NOBYPASSRLS`, non-superuser).
+2. **Omega Durable Execution**: Agent runs execute through `@future-agi/omega-core` (`createOmega`, `DurableRunController`, `DurableRunWorker`) backed by PostgreSQL (`omega_durable_runs` + `agent_checkpoints`).
+3. **Human-in-the-Loop Approval Gate**: Omega's `approveTool` blocks unapproved direct writes during planning; approved actions validate both `agent.approve` and domain permissions (`production.manage`, `inventory.manage`, `orders.manage`) before mutation.
+4. **TraceAI + Evaluation**: `@traceai/fi-core` (`FITracer`, `register`, `SimpleSpanProcessor`) captures structured spans across agent lifecycle steps, tool calls, and errors, paired with an 8-scenario Omega `EvalRunner` benchmark.
 
----
+## 4. Architecture & Tech Stack
 
-## Prerequisites
+- **Backend API**: NestJS 12, TypeScript 5.9, Node.js `>=22.18.0`, PostgreSQL `pg` pool (`apps/api/src/`)
+  - Modules: `config`, `database`, `auth`, `organizations`, `workflows`, `orders`, `inventory`, `production`, `quality`, `finance`, `knowledge`, `audit`, `agent`
+- **AI, Vector Knowledge & Observability**: `@future-agi/omega-core@^1.17.1` (`chatCompletionsModel` -> Meta Model API `https://api.meta.ai/v1`, `muse-spark-1.3`), `@qdrant/js-client-rest@^1.21.0` (`sentence-transformers/all-minilm-l6-v2`), `@traceai/fi-core@^1.4.2`, `@opentelemetry/api`, `@opentelemetry/sdk-trace-base`
+- **Database**: PostgreSQL 16 (`0001_foundation`, `0002_auth`, `0003_manufacturing_core`, and forward-only `0004_financial_and_knowledge`, tracked in `schema_migrations`)
+- **Frontend Web App**: React 19, TypeScript, Vite (`apps/web/src/`)
+  - Views: Dashboard, Orders, Production, Inventory, Conversational AI Agent Workspace, Audit History
 
-- **Node.js `>=22.12.0`** (verified on Node 22+ and 24; required by `@nestjs/throttler` and `--env-file-if-exists`)
-- **PostgreSQL 15+** (16+ recommended), either via Docker Desktop or native Windows installation with `psql`
+Architecture, schema, API, and security details:
+- [`docs/API.md`](docs/API.md)
+- [`docs/architecture/SCHEMA_AND_AGENT.md`](docs/architecture/SCHEMA_AND_AGENT.md)
+- [`docs/architecture/DECISIONS.md`](docs/architecture/DECISIONS.md)
 
 ---
 
-## Windows PowerShell Setup
+## 5. Environment Variable Reference
 
-### 1. Start PostgreSQL and create a fresh database
+Configure `apps/api/.env` locally (never commit `.env`):
 
-**Option A — Using Docker Desktop (recommended disposable local DB):**
-Start Docker Desktop, then run:
-```powershell
-docker run -d --name mfg-postgres `
-  -e POSTGRES_USER=postgres `
-  -e POSTGRES_PASSWORD=postgres `
-  -e POSTGRES_DB=mfg `
-  -p 5432:5432 `
-  postgres:16-alpine
-```
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | — | `postgres://app_api:<password>@localhost:5433/manufacturing_db` |
+| `JWT_SECRET` | Yes | — | Cryptographic secret (≥32 non-whitespace chars) |
+| `PORT` | No | `3000` | NestJS API listen port |
+| `RATE_LIMIT` | No | `30` | Requests per 60s window (`ThrottlerGuard`) |
+| `DB_POOL_MAX` | No | `20` | PostgreSQL pool size |
+| `CORS_ORIGIN` | No | `http://localhost:5173` | Allowed frontend origins (comma-separated) |
+| `MODEL_API_KEY` | Yes *(prod agent)* | *(unset)* | Bearer key for Meta Model API (`OMEGA_MODEL_API_KEY` alias supported). Production runs fail explicitly (`503 REAL_MODEL_UNCONFIGURED`) if unset. |
+| `OMEGA_MODEL` | No | `muse-spark-1.3` | Model name sent to the configured OpenAI-compatible provider |
+| `OMEGA_MODEL_BASE_URL` | No | `https://api.meta.ai/v1` | Base URL for Omega `chatCompletionsModel` provider |
+| `OMEGA_MODEL_TIMEOUT_MS` | No | `25000` | Per-request timeout (ms) for model API calls (max `120000`) |
+| `OMEGA_MAX_TOOL_CALLS` | No | `8` | Bounded per-run tool call limit (1–25) |
+| `OPENAI_API_KEY` | No | *(unset)* | Optional fallback live provider key only when `MODEL_API_KEY` is unset |
+| `QDRANT_URL` | No | *(unset)* | Optional Qdrant Cloud cluster URL for SOP retrieval (`@qdrant/js-client-rest`) |
+| `QDRANT_API_KEY` | No | *(unset)* | Optional Qdrant API key paired with `QDRANT_URL` |
+| `QDRANT_COLLECTION` | No | `manufacturing_sops_v1` | Qdrant collection storing 384-dim `Cosine` SOP vectors |
+| `QDRANT_INFERENCE_MODEL` | No | `sentence-transformers/all-minilm-l6-v2` | Qdrant Cloud Inference model used when `QDRANT_URL` is configured |
+| `FI_API_KEY` / `FI_SECRET_KEY` | No | *(unset)* | Enables remote Future AGI trace egress; omits -> local TraceAI OTel span capture |
+| `TRAJECTDB_URL` / `OMEGA_TRAJECTDB_URL` | No | *(unset)* | Optional remote `future-agi/trajectdb` server URL (`TrajectClient` ATQL & span sync); embedded `TrajectDB` engine runs automatically via `@future-agi/omega-core` |
+| `TRAJECTDB_API_KEY` | No | *(unset)* | Optional Bearer key paired with `TRAJECTDB_URL` |
 
-**Option B — Native Windows PostgreSQL:**
-If PostgreSQL is not installed yet:
-```powershell
-winget install PostgreSQL.PostgreSQL.16
-```
-Then create an empty database (for example `mfg`) with `psql`:
-```powershell
-$env:PGPASSWORD = "your-postgres-superuser-password"
-psql -h localhost -U postgres -c "CREATE DATABASE mfg;"
-```
+### Financial Metric Integrity
 
-### 2. Run SQL migrations and set the `app_api` password
+Conversational analytics (`Asia/Kolkata` calendar day) strictly separates:
+1. **Order Value**: Sum of `orders.total_amount` where priced (orders without `total_amount` are explicitly reported as missing pricing).
+2. **Invoiced Revenue**: Sum of `invoices.total_amount` where `status IN ('issued', 'partially_paid', 'paid')` (excludes `draft` and `cancelled`).
+3. **Payments Received**: Sum of completed `payment_transactions.amount` against active invoices—never inferred from `orders`.
+4. **Outstanding Balance**: `totalActiveInvoicedAmount - totalCollectedRevenueAllTime`.
 
-Run migrations as the PostgreSQL superuser/owner (`postgres`), then set a password for the restricted `app_api` role used by the NestJS server.
+Demo seeding never fabricates payment transactions.
 
-**With Docker:**
-```powershell
-Get-Content apps\api\prisma\migrations\0001_foundation\migration.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg -v ON_ERROR_STOP=1
-Get-Content apps\api\prisma\migrations\0002_auth\migration.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg -v ON_ERROR_STOP=1
-docker exec -i mfg-postgres psql -U postgres -d mfg -v ON_ERROR_STOP=1 -c "ALTER ROLE app_api PASSWORD 'change-me-app-api-password';"
-```
+---
 
-**With local `psql`:**
-```powershell
-$ADMIN_URL = "postgres://postgres:your-postgres-superuser-password@localhost:5432/mfg"
-psql $ADMIN_URL -v ON_ERROR_STOP=1 -f apps\api\prisma\migrations\0001_foundation\migration.sql
-psql $ADMIN_URL -v ON_ERROR_STOP=1 -f apps\api\prisma\migrations\0002_auth\migration.sql
-psql $ADMIN_URL -v ON_ERROR_STOP=1 -c "ALTER ROLE app_api PASSWORD 'change-me-app-api-password';"
-```
+## 6. How to Run Locally
 
-> **Important:** The API must connect as `app_api` (which inherits `app_user`), **never** as `postgres`, a superuser, `BYPASSRLS`, or table owner. Startup enforces this check and refuses to boot if the DB role can bypass RLS.
+### Prerequisites
+- Node.js `>=22.18.0` (verified on `v24.22.1`)
+- Docker Desktop running dedicated `manufacturing-postgres` container on port `5433`
 
-### 3. Install dependencies, configure `.env`, and build
+### Start the Backend API
 
 ```powershell
-Set-Location apps\api
-npm ci
-Copy-Item .env.example .env
+cd apps/api
+npm install
+npm run build
+# Migrations require admin privileges via DATABASE_ADMIN_URL (never store admin creds in apps/api/.env):
+# $env:DATABASE_ADMIN_URL='postgres://manufacturing_admin:<admin-password>@localhost:5433/manufacturing_db'; npm run migrate
+npm start
 ```
 
-Edit `apps\api\.env` (never commit `.env` or share secrets in logs):
-```env
-DATABASE_URL=postgres://app_api:change-me-app-api-password@localhost:5432/mfg
-JWT_SECRET=replace-with-a-random-32-plus-character-secret-value
-PORT=3000
-RATE_LIMIT=30
-DB_POOL_MAX=20
-```
+Verify health on `http://localhost:3000/health`.
 
-Generate a random 32+ character `JWT_SECRET` in PowerShell if needed:
+### Start the Frontend Web App
+
 ```powershell
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+cd apps/web
+npm install
+npm run dev
 ```
 
-Build the API:
+Open `http://localhost:5173`, register an account, create an organization, and click **Load Synthetic Demo Data** (or run the CLI seed below).
+
+---
+
+## 7. How to Seed Synthetic Demo Data
+
+All demo records are clearly labelled synthetic demonstration data and inserted idempotently:
+
 ```powershell
+cd apps/api
+npm run seed
+```
+
+Optional target account flags: `node --env-file-if-exists=.env scripts/seed.js --email <email> --password <password>`.
+
+Seeded synthetic scenario (`ThreadCraft Apparel Pvt Ltd (Demo)`):
+- 1 manufacturing unit + 9 departments (`Stitching Line A` 220/day, `Stitching Line B` 350/day, etc.)
+- Configurable 9-stage apparel workflow with finish-to-start dependencies & QC gates
+- `ORD-1042`: Primary delayed order (Stitching bottleneck `665` pcs pending + `300m` cotton shortage with `420m` unreserved stock + `25` pcs rework)
+- `ORD-1043`: Material shortage with `0` stock and missing supplier ETA on zipper receipt `PO-ZIP-4410`
+- `ORD-1044`: Quality rework hold (`OVER-TENSION`, `60` pcs)
+- `ORD-1045`: On-track order
+
+---
+
+## 8. How to Run Tests
+
+### Backend Typecheck, Build & Suites
+
+```powershell
+cd apps/api
 npm run typecheck
+npm run build
+node --env-file-if-exists=.env --test --test-concurrency=1 test/manufacturing.test.js test/agent.test.js test/phase2_meta_qdrant_finance.test.js test/stagek_trajectdb.test.js test/stagel_e2e_demo.test.js
+```
+
+To run the baseline Phase 1A test suite (`test/api.test.js`), start the API temporarily on port `3000` with `RATE_LIMIT=1000` and execute `node --env-file-if-exists=.env --test test/api.test.js`.
+
+### Frontend Typecheck, Tests & Build
+
+```powershell
+cd apps/web
+npm run typecheck
+npm test
 npm run build
 ```
 
-### 4. Start the API server
-
-From `apps/api`:
-```powershell
-npm start
-```
-(`npm start` runs `node --env-file-if-exists=.env dist/main.js`, so `.env` is loaded automatically while allowing shell environment overrides.)
-
-### 5. Run integration and SQL security tests
-
-For integration testing (which sends a 40-request concurrency burst plus full auth/tenancy checks), run the server with a higher `RATE_LIMIT` so the throttler does not reject the test suite:
-
-**Terminal 1 (from `apps/api`):**
-```powershell
-$env:RATE_LIMIT = "1000"
-npm start
-```
-
-**Terminal 2 (from `apps/api`):**
-```powershell
-npm test
-```
-(`npm test` loads `JWT_SECRET` and `PORT` via `--env-file-if-exists=.env`; you can also override `API_URL` if running on a custom host/port.)
-
-**Optional SQL-only isolation and security checks (on a disposable database):**
-```powershell
-# Foundation RLS test (creates disposable DB, runs 0001 + tests/isolation.sql)
-docker exec -i mfg-postgres psql -U postgres -c "CREATE DATABASE mfg_iso;"
-Get-Content apps\api\prisma\migrations\0001_foundation\migration.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg_iso -v ON_ERROR_STOP=1
-Get-Content tests\isolation.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg_iso -v ON_ERROR_STOP=1
-docker exec -i mfg-postgres psql -U postgres -c "DROP DATABASE mfg_iso;"
-
-# Auth & privilege security SQL test (after 0001 + 0002 on disposable DB mfg_sec)
-docker exec -i mfg-postgres psql -U postgres -c "CREATE DATABASE mfg_sec;"
-Get-Content apps\api\prisma\migrations\0001_foundation\migration.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg_sec -v ON_ERROR_STOP=1
-Get-Content apps\api\prisma\migrations\0002_auth\migration.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg_sec -v ON_ERROR_STOP=1
-Get-Content tests\auth_security.sql -Raw | docker exec -i mfg-postgres psql -U postgres -d mfg_sec -v ON_ERROR_STOP=1
-docker exec -i mfg-postgres psql -U postgres -c "DROP DATABASE mfg_sec;"
-```
-
 ---
 
-## Environment Variables
+## 9. How to Run the Stage L Apparel Recovery Demo Locally
 
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | Yes | — | `postgres://` or `postgresql://` URL for the `app_api` role |
-| `JWT_SECRET` | Yes | — | Secret for `HS256` JWT signing/verification (minimum 32 non-whitespace characters) |
-| `PORT` | No | `3000` | HTTP listen port (`1..65535`) |
-| `RATE_LIMIT` | No | `30` | Maximum HTTP requests per minute per client |
-| `DB_POOL_MAX` | No | `20` | Maximum PostgreSQL pool connections (`1..100`) |
+1. Start PostgreSQL (`manufacturing-postgres` on port `5433`), start the API (`cd apps/api; npm start`), and start the web app (`cd apps/web; npm run dev`).
+2. Open `http://localhost:5173`, switch to **Create Account** (register an email + password), and create an organization (e.g., `ThreadCraft Apparel Demo`).
+3. On the Dashboard, click **Load Synthetic Demo Data** (or run `npm run seed` in `apps/api`). Confirm `ORD-1042` appears as `delayed` with a `Stitching` bottleneck and `MAT-COT-240` shortage (`300.00`).
+4. Open **AI Agent Workspace**:
+   - Inspect top capability badges (`Model`, `Qdrant SOPs`, `Finance Ledger`, `TrajectDB`).
+   - *(Required only when `MODEL_API_KEY` is unset)* Toggle **Explicit Simulated Mode (Not a real LLM)** explicitly. Production mode rejects unconfigured keys cleanly (`503 REAL_MODEL_UNCONFIGURED`).
+   - Optionally check **Simulate checkpoint interrupt** or **Simulate post-tool crash**, enter `"Order ORD-1042 is delayed. Investigate inventory, stitching bottleneck, and propose a recovery plan."`, and click **Run Simulated Agent** (or **Ask Live Agent** when `MODEL_API_KEY` is configured).
+5. If interrupted, click **Resume from Last Checkpoint** (`POST /organizations/:org/agent/runs/:runId/resume`) and verify tool counts do not duplicate.
+6. Review proposed actions, verified DB evidence, and explicit missing/unavailable fields, then click **Approve & Execute** or **Reject** (`agent_approvals`). Confirm **Post-Execution PostgreSQL Verification Passed** re-reads live DB state.
+7. **TrajectDB Failure Analysis & TraceAI**:
+   - To observe exact failed-step localization, select `get_material_shortages` in **Fail tool**, submit a prompt, and inspect **TrajectDB Trajectory & Failure Analysis** (`Exact Failed Step`, `Likely Cause`, counterfactual fork with `replayedPrefixSteps=0`, and redacted PII count).
+   - Click **Run 10-Case Eval (Simulated Fixture)** (`POST /organizations/:org/agent/evals/run`) and **Run TrajectDB 8-Case Analysis** (`POST /organizations/:org/agent/trajectdb/benchmark`) to inspect confusion-matrix metrics and TraceAI OTel spans (`GET /organizations/:org/agent/traces`).
 
----
+## 10. Pre-Migration (`0003`) vs. Post-Migration (`0004`) Capabilities & External Credentials
 
-## Not Yet Built
-
-Prisma schema/client integration, OpenAPI/Swagger runtime UI, password reset, member invitations, user/member deactivation endpoints, custom role management APIs, additional default roles, onboarding profile fields and logo upload, workflow edit/reorder/disable endpoints, CRM, production management, frontend, and AI service.
-# manufacturing-management-platform
+| Component | Current Status on `0003` Schema (Default) | Requires External Credentials / Admin Approval |
+|---|---|---|
+| Core Auth, RBAC, Workflows, Orders, Inventory, Production, QC, Audit | **Active live** against PostgreSQL 16 (`app_api` + RLS) | No (only `DATABASE_URL` + `JWT_SECRET`) |
+| Omega Durable Agent, Checkpoint Resume, Idempotent Approvals & Recovery | **Active live** (`simulated_test` explicit local mode) | Live LLM reasoning requires `MODEL_API_KEY` (`muse-spark-1.3` / `https://api.meta.ai/v1`) or `OPENAI_API_KEY`; without it, `executionMode: "production"` returns `503 REAL_MODEL_UNCONFIGURED` |
+| TraceAI OpenTelemetry Capture | **Active live** (local `InMemorySpanExporter`) | Remote Future AGI OTLP egress requires `FI_API_KEY` + `FI_SECRET_KEY` |
+| TrajectDB Trajectory & Failure Analysis (`omega.trajectdb.v1`) | **Active live** (embedded `TrajectDB` + PII redaction) | Remote `future-agi/trajectdb` server sync (`TrajectClient` ATQL) requires `TRAJECTDB_URL` + `TRAJECTDB_API_KEY` |
+| Qdrant Manufacturing SOP Vector Retrieval | **Optional / Disabled cleanly** (`results: []`) | Requires `QDRANT_URL` + `QDRANT_API_KEY` (plus `0004` migration for persistent `knowledge_documents` registry & `knowledge.*` Owner permissions) |
+| Normalized Invoice & Payment Ledger (`0004_financial_and_knowledge`) | **Pending approval & admin migration** (`hasFinancialLedger: false`; finance endpoints reject with `403`/`503` without inventing revenue) | Requires DBA approval + transient `DATABASE_ADMIN_URL` (`npm run migrate` in `apps/api`) |
